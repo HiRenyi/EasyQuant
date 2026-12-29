@@ -77,3 +77,54 @@ class TestNeutralizeFactorIntegration:
         factor = pd.Series(np.random.RandomState(2).randn(10))
         result = neutralize_factor(factor, market_df, industry=False, market_cap=False)
         pd.testing.assert_series_equal(result, factor)
+
+    def test_stock_sorted_order_preserves_alignment(self, monkeypatch):
+        """Regression: market_df sorted by [stock_code, trade_date] must align results properly."""
+        dates = pd.date_range("2024-01-01", periods=4, freq="D")
+        stocks = [f"sh.{600000+i}" for i in range(8)]
+        rng = np.random.RandomState(123)
+
+        # Build date-sorted baseline
+        rows = [{"trade_date": d, "stock_code": s} for d in dates for s in stocks]
+        df_by_date = pd.DataFrame(rows)
+        df_by_date["close"] = rng.uniform(10, 50, len(df_by_date))
+        df_by_date["volume"] = rng.uniform(1e6, 1e7, len(df_by_date))
+        df_by_date["factor_value"] = rng.randn(len(df_by_date))
+
+        ind_df = pd.DataFrame({
+            "stock_code": stocks,
+            "industry": ["银行" if i < 4 else "科技" for i in range(len(stocks))],
+        })
+        monkeypatch.setattr("quantgpt.neutralize.get_industry_data", lambda _codes: ind_df)
+
+        # Stock-sorted order (as used in backtest.py)
+        df_by_stock = df_by_date.sort_values(["stock_code", "trade_date"]).copy()
+
+        res_by_date = neutralize_factor(
+            df_by_date["factor_value"], df_by_date, industry=True, market_cap=True
+        )
+        res_by_stock = neutralize_factor(
+            df_by_stock["factor_value"], df_by_stock, industry=True, market_cap=True
+        )
+
+        # Re-align by (trade_date, stock_code) and assert identical values
+        expected = df_by_date.assign(neut=res_by_date).set_index(["trade_date", "stock_code"])["neut"]
+        actual = df_by_stock.assign(neut=res_by_stock).set_index(["trade_date", "stock_code"])["neut"]
+        pd.testing.assert_series_equal(actual.reindex(expected.index), expected, atol=1e-10)
+
+        # Verify cap_neutralize and industry_neutralize individually on stock-sorted data
+        df_ind = df_by_stock.merge(ind_df, on="stock_code", how="left")
+        ind_res = industry_neutralize(df_ind)
+        assert list(ind_res.index) == list(df_ind.index)
+        df_ind["neut"] = ind_res
+        np.testing.assert_allclose(
+            df_ind.groupby(["trade_date", "industry"])["neut"].mean().values, 0, atol=1e-10
+        )
+
+        df_cap = df_by_stock.assign(market_cap=df_by_stock["close"] * df_by_stock["volume"])
+        cap_res = cap_neutralize(df_cap)
+        assert list(cap_res.index) == list(df_cap.index)
+        for _, g in df_cap.assign(neut=cap_res).groupby("trade_date"):
+            log_cap = np.log(g["market_cap"].values + 1)
+            corr = np.corrcoef(g["neut"].values, log_cap)[0, 1]
+            assert abs(corr) < 1e-10

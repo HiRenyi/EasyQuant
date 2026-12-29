@@ -34,19 +34,22 @@ function generateStockInterpretation(
   stock: StockFactorInfo,
   flipped: boolean,
   topGroupAnnualReturn: number,
+  maxGroupLabel = "G5",
 ): string {
   const rankPct = Math.round(stock.factor_rank * 100);
-  const isTop = flipped ? stock.group_label === "G5" : stock.group_label === "G1";
-  const isBottom = flipped ? stock.group_label === "G1" : stock.group_label === "G5";
+  const isTop = flipped ? stock.group_label === "G1" : stock.group_label === maxGroupLabel;
+  const isBottom = flipped ? stock.group_label === maxGroupLabel : stock.group_label === "G1";
   const returnStr = stock.period_return >= 0
     ? `上涨 ${pct(stock.period_return)}`
     : `下跌 ${pct(Math.abs(stock.period_return))}`;
 
   let signal = "";
   if (isTop) {
-    signal = `该股票因子信号强度处于前 ${100 - rankPct}%，属于强信号区间（${stock.group_label} 组）。`;
+    const topPct = Math.max(1, 100 - rankPct);
+    signal = `该股票因子信号强度处于前 ${topPct}%，属于强信号区间（${stock.group_label} 组）。`;
   } else if (isBottom) {
-    signal = `该股票因子信号强度处于后 ${rankPct}%，属于弱信号区间（${stock.group_label} 组）。`;
+    const bottomPct = Math.max(1, rankPct);
+    signal = `该股票因子信号强度处于后 ${bottomPct}%，属于弱信号区间（${stock.group_label} 组）。`;
   } else {
     signal = `该股票因子信号强度处于中间区间（${stock.group_label} 组，强度 ${rankPct}%）。`;
   }
@@ -75,6 +78,15 @@ export default function StockFactorPanel({ data, topGroupAnnualReturn }: Props) 
     return [...data.stocks]
       .sort((a, b) => b.factor_rank - a.factor_rank)
       .slice(0, 10);
+  }, [data.stocks]);
+
+  const maxGroupLabel = useMemo(() => {
+    if (data.stocks.length === 0) return "G5";
+    const maxGroup = data.stocks.reduce(
+      (max, s) => (s.group > max ? s.group : max),
+      data.stocks[0].group,
+    );
+    return `G${maxGroup + 1}`;
   }, [data.stocks]);
 
   // Stock search
@@ -185,6 +197,7 @@ export default function StockFactorPanel({ data, topGroupAnnualReturn }: Props) 
                   searchResult,
                   data.flipped,
                   topGroupAnnualReturn,
+                  maxGroupLabel,
                 )}
               </p>
               <p className="text-[10px] text-gray-400 mt-1.5">基于历史回测数据，不构成投资建议</p>

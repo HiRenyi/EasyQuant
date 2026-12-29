@@ -35,17 +35,10 @@ def industry_neutralize(
         industry_col: Column name for industry classification.
 
     Returns:
-        Neutralized factor values as Series.
+        Neutralized factor values as Series aligned to factor_df.index.
     """
-    def _neutralize_date(group):
-        fv = group["factor_value"]
-        ind = group[industry_col]
-        # Subtract industry mean
-        ind_mean = fv.groupby(ind).transform("mean")
-        return fv - ind_mean
-
-    result = factor_df.groupby("trade_date", group_keys=False).apply(_neutralize_date)
-    return result
+    ind_mean = factor_df.groupby(["trade_date", industry_col])["factor_value"].transform("mean")
+    return factor_df["factor_value"] - ind_mean
 
 
 def cap_neutralize(
@@ -61,30 +54,33 @@ def cap_neutralize(
         cap_col: Column name for market capitalization.
 
     Returns:
-        Neutralized factor values as Series (regression residuals).
+        Neutralized factor values as Series (regression residuals) aligned to factor_df.index.
     """
-    def _neutralize_date(group):
-        fv = group["factor_value"].values
-        cap = group[cap_col].values
-        # Log transform
-        log_cap = np.log(cap + 1)
-        # Simple OLS: factor = a + b * log_cap + residual
+    n = len(factor_df)
+    fv_all = factor_df["factor_value"].to_numpy(dtype=float, copy=False)
+    cap_all = factor_df[cap_col].to_numpy(dtype=float, copy=False)
+    residuals_all = np.full(n, np.nan, dtype=float)
+
+    for pos in factor_df.groupby("trade_date", sort=False).indices.values():
+        fv = fv_all[pos]
+        cap = cap_all[pos]
+        with np.errstate(invalid="ignore"):
+            log_cap = np.log(cap + 1)
         valid = ~(np.isnan(fv) | np.isnan(log_cap) | (log_cap == 0))
         if valid.sum() < 5:
-            return pd.Series(fv, index=group.index)
+            residuals_all[pos] = fv
+            continue
         X = np.column_stack([np.ones(valid.sum()), log_cap[valid]])
         y = fv[valid]
         try:
             beta = np.linalg.lstsq(X, y, rcond=None)[0]
-            predicted = X @ beta
-            residuals = np.full(len(fv), np.nan)
-            residuals[valid] = y - predicted
-            return pd.Series(residuals, index=group.index)
+            res = np.full(len(fv), np.nan, dtype=float)
+            res[valid] = y - X @ beta
+            residuals_all[pos] = res
         except Exception:
-            return pd.Series(fv, index=group.index)
+            residuals_all[pos] = fv
 
-    result = factor_df.groupby("trade_date", group_keys=False).apply(_neutralize_date)
-    return result
+    return pd.Series(residuals_all, index=factor_df.index, name="factor_value")
 
 
 def neutralize_factor(
@@ -102,32 +98,33 @@ def neutralize_factor(
         market_cap: Whether to apply market-cap neutralization.
 
     Returns:
-        Neutralized factor values.
+        Neutralized factor values aligned to factor_values.index.
     """
     if not industry and not market_cap:
         return factor_values
 
-    work = market_df[["trade_date", "stock_code"]].copy()
-    work["factor_value"] = factor_values.values
+    work = market_df[["trade_date", "stock_code"]].reset_index(drop=True).copy()
+    work["factor_value"] = factor_values.to_numpy(dtype=float, copy=True)
 
     if industry:
         # Get industry data
         ind_data = get_industry_data(market_df["stock_code"].unique().tolist())
         if ind_data is not None and len(ind_data) > 0:
-            work = work.merge(ind_data[["stock_code", "industry"]], on="stock_code", how="left")
+            ind_unique = ind_data[["stock_code", "industry"]].drop_duplicates(subset=["stock_code"])
+            work = work.merge(ind_unique, on="stock_code", how="left")
             work["industry"] = work["industry"].fillna("其他")
-            work["factor_value"] = industry_neutralize(work).values
+            work["factor_value"] = industry_neutralize(work)
             work = work.drop(columns=["industry"])
         else:
             logger.warning("Industry data not available, skipping industry neutralization")
 
     if market_cap:
         # Use close * volume as rough market cap proxy (actual cap data not available)
-        work["market_cap"] = market_df["close"].values * market_df["volume"].values
-        work["factor_value"] = cap_neutralize(work).values
+        work["market_cap"] = market_df["close"].to_numpy(dtype=float) * market_df["volume"].to_numpy(dtype=float)
+        work["factor_value"] = cap_neutralize(work)
         work = work.drop(columns=["market_cap"])
 
-    return pd.Series(work["factor_value"].values, index=factor_values.index)
+    return pd.Series(work["factor_value"].to_numpy(), index=factor_values.index)
 
 
 def get_industry_data(stock_codes: list) -> pd.DataFrame | None:
